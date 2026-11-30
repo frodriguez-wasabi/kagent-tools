@@ -451,6 +451,22 @@ Labels:             app=test`
 		resultText := getResultText(result)
 		assert.Contains(t, resultText, "test-deployment")
 	})
+
+	t.Run("label_selector describes every match", func(t *testing.T) {
+		mock := cmd.NewMockShellExecutor()
+		mock.AddCommandString("kubectl", []string{"describe", "pod", "-l", "app=nginx", "-n", "app"}, "described", nil)
+		describeCtx := cmd.WithShellExecutor(context.Background(), mock)
+
+		k8sTool := newTestK8sTool()
+		result, _, err := k8sTool.handleKubectlDescribeTool(describeCtx, &sdkmcp.CallToolRequest{},
+			describeInput{ResourceType: "pod", Namespace: "app", LabelSelector: "app=nginx"})
+		assert.NoError(t, err)
+		assert.False(t, result.IsError)
+
+		callLog := mock.GetCallLog()
+		require.Len(t, callLog, 1)
+		assert.Equal(t, []string{"describe", "pod", "-l", "app=nginx", "-n", "app"}, callLog[0].Args)
+	})
 }
 
 func TestHandleKubectlGetEnhanced(t *testing.T) {
@@ -484,6 +500,46 @@ func TestHandleKubectlGetEnhanced(t *testing.T) {
 		assert.NoError(t, err)
 		assert.NotNil(t, result)
 		assert.False(t, result.IsError)
+	})
+
+	t.Run("label_selector is passed as kubectl -l", func(t *testing.T) {
+		mock := cmd.NewMockShellExecutor()
+		mock.AddCommandString("kubectl", []string{"get", "pods", "-n", "app", "-l", "app=nginx", "-o", "wide"}, "ok", nil)
+		getCtx := cmd.WithShellExecutor(context.Background(), mock)
+
+		k8sTool := newTestK8sTool()
+		result, _, err := k8sTool.handleKubectlGetEnhanced(getCtx, &sdkmcp.CallToolRequest{},
+			getResourcesInput{ResourceType: "pods", Namespace: "app", LabelSelector: "app=nginx"})
+		assert.NoError(t, err)
+		assert.False(t, result.IsError)
+
+		callLog := mock.GetCallLog()
+		require.Len(t, callLog, 1)
+		assert.Equal(t, []string{"get", "pods", "-n", "app", "-l", "app=nginx", "-o", "wide"}, callLog[0].Args)
+	})
+
+	t.Run("set-based label_selector is accepted", func(t *testing.T) {
+		mock := cmd.NewMockShellExecutor()
+		mock.AddCommandString("kubectl", []string{"get", "pods", "-l", "env in (prod,staging)", "-o", "wide"}, "ok", nil)
+		getCtx := cmd.WithShellExecutor(context.Background(), mock)
+
+		k8sTool := newTestK8sTool()
+		result, _, err := k8sTool.handleKubectlGetEnhanced(getCtx, &sdkmcp.CallToolRequest{},
+			getResourcesInput{ResourceType: "pods", LabelSelector: "env in (prod,staging)"})
+		assert.NoError(t, err)
+		assert.False(t, result.IsError)
+	})
+
+	t.Run("invalid label_selector does not call kubectl", func(t *testing.T) {
+		mock := cmd.NewMockShellExecutor()
+		getCtx := cmd.WithShellExecutor(context.Background(), mock)
+
+		k8sTool := newTestK8sTool()
+		result, _, err := k8sTool.handleKubectlGetEnhanced(getCtx, &sdkmcp.CallToolRequest{},
+			getResourcesInput{ResourceType: "pods", LabelSelector: "app=nginx;rm"})
+		assert.NoError(t, err)
+		assert.True(t, result.IsError)
+		assert.Empty(t, mock.GetCallLog())
 	})
 }
 
@@ -537,6 +593,36 @@ log line 2`
 		callLog := mock.GetCallLog()
 		require.Len(t, callLog, 1)
 		assert.Equal(t, []string{"logs", "test-pod", "-n", "default", "--previous", "--tail", "50"}, callLog[0].Args)
+	})
+
+	t.Run("label_selector replaces pod_name", func(t *testing.T) {
+		mock := cmd.NewMockShellExecutor()
+		mock.AddCommandString("kubectl",
+			[]string{"logs", "-n", "app", "-l", "app=nginx", "--tail", "50"},
+			"combined logs", nil)
+		logsCtx := cmd.WithShellExecutor(context.Background(), mock)
+
+		k8sTool := newTestK8sTool()
+		result, _, err := k8sTool.handleKubectlLogsEnhanced(logsCtx, &sdkmcp.CallToolRequest{},
+			logsInput{Namespace: "app", LabelSelector: "app=nginx"})
+		assert.NoError(t, err)
+		assert.False(t, result.IsError)
+
+		callLog := mock.GetCallLog()
+		require.Len(t, callLog, 1)
+		assert.Equal(t, []string{"logs", "-n", "app", "-l", "app=nginx", "--tail", "50"}, callLog[0].Args)
+	})
+
+	t.Run("pod_name and label_selector together are rejected", func(t *testing.T) {
+		mock := cmd.NewMockShellExecutor()
+		logsCtx := cmd.WithShellExecutor(context.Background(), mock)
+
+		k8sTool := newTestK8sTool()
+		result, _, err := k8sTool.handleKubectlLogsEnhanced(logsCtx, &sdkmcp.CallToolRequest{},
+			logsInput{PodName: "test-pod", LabelSelector: "app=nginx"})
+		assert.NoError(t, err)
+		assert.True(t, result.IsError)
+		assert.Empty(t, mock.GetCallLog())
 	})
 
 	t.Run("previous is omitted when false", func(t *testing.T) {
