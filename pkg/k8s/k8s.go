@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"net/http"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -53,12 +54,27 @@ func (k *K8sTool) runKubectlCommandWithCacheInvalidation(ctx context.Context, he
 	return result, err
 }
 
+// labelSelectorPattern is a kubectl -l selector, including set-based
+// expressions. The value is one argv element, not a shell string.
+var labelSelectorPattern = regexp.MustCompile(`^[A-Za-z0-9._/\-!=,() ]+$`)
+
+func labelSelectorArgs(selector string) ([]string, error) {
+	if selector == "" {
+		return nil, nil
+	}
+	if len(selector) > 1024 || !labelSelectorPattern.MatchString(selector) {
+		return nil, fmt.Errorf("invalid label_selector")
+	}
+	return []string{"-l", selector}, nil
+}
+
 // getResourcesInput is the typed input for k8s_get_resources.
 type getResourcesInput struct {
 	ResourceType  string `json:"resource_type" jsonschema:"Type of resource (pod, service, deployment, etc.)"`
 	ResourceName  string `json:"resource_name" jsonschema:"Name of specific resource (optional)"`
 	Namespace     string `json:"namespace" jsonschema:"Namespace to query (optional)"`
 	AllNamespaces bool   `json:"all_namespaces" jsonschema:"Query all namespaces"`
+	LabelSelector string `json:"label_selector" jsonschema:"kubectl label selector, for example app=nginx or env in (prod,staging). Optional"`
 	Output        string `json:"output" jsonschema:"Output format (json, yaml, wide)"`
 }
 
@@ -83,6 +99,12 @@ func (k *K8sTool) handleKubectlGetEnhanced(ctx context.Context, request *sdkmcp.
 		args = append(args, "-n", in.Namespace)
 	}
 
+	selectorArgs, selErr := labelSelectorArgs(in.LabelSelector)
+	if selErr != nil {
+		return mcp.TextError(selErr.Error())
+	}
+	args = append(args, selectorArgs...)
+
 	args = append(args, "-o", in.Output)
 
 	res, err := k.runKubectlCommand(ctx, mcp.Header(request), args...)
@@ -91,17 +113,21 @@ func (k *K8sTool) handleKubectlGetEnhanced(ctx context.Context, request *sdkmcp.
 
 // logsInput is the typed input for k8s_get_pod_logs.
 type logsInput struct {
-	PodName   string `json:"pod_name" jsonschema:"Name of the pod"`
-	Namespace string `json:"namespace" jsonschema:"Namespace of the pod (default: default)"`
-	Container string `json:"container" jsonschema:"Container name (for multi-container pods)"`
-	TailLines int    `json:"tail_lines" jsonschema:"Number of lines to show from the end (default: 50)"`
-	Previous  bool   `json:"previous" jsonschema:"Return logs from the previous, terminated container instance (kubectl logs --previous)"`
+	PodName       string `json:"pod_name" jsonschema:"Name of the pod. Omit when label_selector is set"`
+	Namespace     string `json:"namespace" jsonschema:"Namespace of the pod (default: default)"`
+	Container     string `json:"container" jsonschema:"Container name (for multi-container pods)"`
+	TailLines     int    `json:"tail_lines" jsonschema:"Number of lines to show from the end (default: 50)"`
+	Previous      bool   `json:"previous" jsonschema:"Return logs from the previous, terminated container instance (kubectl logs --previous)"`
+	LabelSelector string `json:"label_selector" jsonschema:"kubectl label selector matching pods, for example app=nginx. Mutually exclusive with pod_name"`
 }
 
 // Get pod logs
 func (k *K8sTool) handleKubectlLogsEnhanced(ctx context.Context, request *sdkmcp.CallToolRequest, in logsInput) (*sdkmcp.CallToolResult, mcp.TextOutput, error) {
-	if in.PodName == "" {
-		return mcp.TextError("pod_name parameter is required")
+	if in.PodName == "" && in.LabelSelector == "" {
+		return mcp.TextError("pod_name or label_selector is required")
+	}
+	if in.PodName != "" && in.LabelSelector != "" {
+		return mcp.TextError("pod_name and label_selector are mutually exclusive")
 	}
 	if in.Namespace == "" {
 		in.Namespace = "default"
@@ -110,7 +136,17 @@ func (k *K8sTool) handleKubectlLogsEnhanced(ctx context.Context, request *sdkmcp
 		in.TailLines = 50
 	}
 
-	args := []string{"logs", in.PodName, "-n", in.Namespace}
+	selectorArgs, selErr := labelSelectorArgs(in.LabelSelector)
+	if selErr != nil {
+		return mcp.TextError(selErr.Error())
+	}
+
+	args := []string{"logs"}
+	if in.PodName != "" {
+		args = append(args, in.PodName)
+	}
+	args = append(args, "-n", in.Namespace)
+	args = append(args, selectorArgs...)
 
 	if in.Container != "" {
 		args = append(args, "-c", in.Container)
@@ -492,18 +528,28 @@ func (k *K8sTool) handleGetAvailableAPIResources(ctx context.Context, request *s
 
 // describeInput is the typed input for k8s_describe_resource.
 type describeInput struct {
-	ResourceType string `json:"resource_type" jsonschema:"Type of resource (deployment, service, pod, node, etc.)"`
-	ResourceName string `json:"resource_name" jsonschema:"Name of the resource"`
-	Namespace    string `json:"namespace" jsonschema:"Namespace of the resource (optional)"`
+	ResourceType  string `json:"resource_type" jsonschema:"Type of resource (deployment, service, pod, node, etc.)"`
+	ResourceName  string `json:"resource_name" jsonschema:"Name of the resource. Omit when label_selector is set"`
+	Namespace     string `json:"namespace" jsonschema:"Namespace of the resource (optional)"`
+	LabelSelector string `json:"label_selector" jsonschema:"kubectl label selector, for example app=nginx. Describes every match when resource_name is omitted"`
 }
 
 // Kubectl describe tool
 func (k *K8sTool) handleKubectlDescribeTool(ctx context.Context, request *sdkmcp.CallToolRequest, in describeInput) (*sdkmcp.CallToolResult, mcp.TextOutput, error) {
-	if in.ResourceType == "" || in.ResourceName == "" {
-		return mcp.TextError("resource_type and resource_name parameters are required")
+	if in.ResourceType == "" || (in.ResourceName == "" && in.LabelSelector == "") {
+		return mcp.TextError("resource_type and one of resource_name or label_selector are required")
 	}
 
-	args := []string{"describe", in.ResourceType, in.ResourceName}
+	selectorArgs, selErr := labelSelectorArgs(in.LabelSelector)
+	if selErr != nil {
+		return mcp.TextError(selErr.Error())
+	}
+
+	args := []string{"describe", in.ResourceType}
+	if in.ResourceName != "" {
+		args = append(args, in.ResourceName)
+	}
+	args = append(args, selectorArgs...)
 	if in.Namespace != "" {
 		args = append(args, "-n", in.Namespace)
 	}
@@ -882,12 +928,13 @@ func RegisterTools(s *sdkmcp.Server, llm llms.Model, kubeconfig string, readOnly
 			"daemonset, statefulset, replicaset, job, cronjob) but NOT for pods, so a pod listing is " +
 			"never a source of image versions; read them from a workload listing or use " +
 			"k8s_get_resource_yaml for the authoritative spec. " +
-			"Node versions (kubelet, container runtime): resource_type=node.",
+			"Node versions (kubelet, container runtime): resource_type=node. " +
+			"label_selector filters with a kubectl label selector (for example app=nginx).",
 	}, k8sTool.handleKubectlGetEnhanced)
 
 	mcp.AddTool(s, "k8s", &sdkmcp.Tool{
 		Name:        "k8s_get_pod_logs",
-		Description: "Get logs from a Kubernetes pod",
+		Description: "Get logs from a Kubernetes pod. Pass pod_name, or label_selector to read every matching pod. The two are mutually exclusive.",
 	}, k8sTool.handleKubectlLogsEnhanced)
 
 	mcp.AddTool(s, "k8s", &sdkmcp.Tool{
@@ -912,7 +959,7 @@ func RegisterTools(s *sdkmcp.Server, llm llms.Model, kubeconfig string, readOnly
 
 	mcp.AddTool(s, "k8s", &sdkmcp.Tool{
 		Name:        "k8s_describe_resource",
-		Description: "Describe a Kubernetes resource in detail",
+		Description: "Describe a Kubernetes resource in detail. Pass resource_name, or label_selector to describe every match.",
 	}, k8sTool.handleKubectlDescribeTool)
 
 	mcp.AddTool(s, "k8s", &sdkmcp.Tool{
